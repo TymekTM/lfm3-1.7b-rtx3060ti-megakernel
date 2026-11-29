@@ -1,0 +1,21 @@
+# Build artifacts
+*.exe
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.ilk
+*.dll
+
+# Model weights
+*.gguf
+*.bin
+*.safetensors
+
+# Python / IDE
+__pycache__/
+*.pyc
+.vscode/
+.vs/
+*.log
