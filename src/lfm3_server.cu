@@ -13,10 +13,14 @@ static void print_usage() {
            "  --model <path>      Path to LFM3-1.7B-Q8_0.gguf (default: E:\\Lmstudio\\lmstudio-community\\LFM3-1.7B-GGUF\\LFM3-1.7B-Q8_0.gguf)\n"
            "  --host <ip>         Bind address (default: 0.0.0.0 for LAN access)\n"
            "  --port <num>        HTTP port (default: 8080)\n"
-           "  --kv-mb <num>       Paged Q8_0 KV cache pool size in MB (default: 4200 -> ~670K tokens!)\n"
+           "  --kv-mb <num>       Paged Q8_0 KV cache pool size in MB (default 4200, auto-capped to the free WDDM VRAM budget)\n"
            "  --pp-chunk <num>    Prefill chunk/block size (default: 4096)\n"
            "  --verify            Run tokenizer + Tensor-Core Prefill + Paged Q8_0 Decode verification\n"
            "  --bench-longctx     Run 128K+ PP and 128K+ Multi-Stream Decode benchmarks\n"
+           "  --verify-batch      Multi-stream isolation test (same prompt in B slots must decode identically)\n"
+           "      --vb-ctx <n>    prompt length for --verify-batch (default 6000)\n"
+           "      --vb-B <n>      streams for --verify-batch (default 32)\n"
+           "      --vb-steps <n>  decode steps for --verify-batch (default 256)\n"
            "  --no-serve          Exit after --verify / --bench-longctx without starting HTTP server\n");
 }
 
@@ -91,6 +95,161 @@ static void run_verification(LFM3ServerEngine& eng) {
 
     eng.kv_mgr.free_slot(slot);
     eng.kv_mgr.free_slot(slot2);
+}
+
+// Multi-stream isolation test: the SAME long Polish prompt is prefilled into B separate slots
+// (separate KV pages, SWA rings and conv states) and decoded together with WRITE_LOGITS=true.
+// Every stream sees bit-identical inputs, so every stream must produce bit-identical tokens.
+// Additionally, at every step the full logits row written for CPU sampling must agree with
+// the in-register GPU argmax (no logit may exceed the value at the GPU-chosen token).
+static bool run_batch_isolation_test(LFM3ServerEngine& eng, int ctx_tokens, int B, int steps) {
+    printf("\n=== MULTI-STREAM ISOLATION TEST: B=%d x %d-token Polish prompt, %d decode steps ===\n",
+           B, ctx_tokens, steps);
+    static const char* para[] = {
+        "Wczoraj wieczorem w Krakowie odbyło się spotkanie mieszkańców dotyczące remontu ulicy Długiej, "
+        "na którym urzędnicy przedstawili harmonogram prac i odpowiadali na pytania o objazdy.",
+        "Zespół badawczy z Politechniki Warszawskiej opisał nową metodę kompresji danych pomiarowych, "
+        "która pozwala zmniejszyć zużycie pamięci o czterdzieści procent bez utraty dokładności.",
+        "Pani Zofia, emerytowana nauczycielka języka polskiego, od lat prowadzi w bibliotece kółko "
+        "czytelnicze, gdzie dzieci rozmawiają o książkach, wierszach i własnych opowiadaniach.",
+        "Prognoza pogody na najbliższy tydzień przewiduje przelotne opady śniegu na południu kraju, "
+        "a na Pomorzu silny wiatr z porywami dochodzącymi do siedemdziesięciu kilometrów na godzinę.",
+        "W sprawozdaniu finansowym spółka wykazała wzrost przychodów o dwanaście procent rok do roku, "
+        "jednak zarząd ostrzega przed rosnącymi kosztami energii i wynagrodzeń w drugim półroczu.",
+        "Żółw błotny jest gatunkiem chronionym w Polsce; jego populacja zmniejszyła się z powodu "
+        "osuszania mokradeł, dlatego przyrodnicy tworzą dla niego nowe, bezpieczne siedliska.",
+    };
+    const int n_para = (int)(sizeof(para) / sizeof(para[0]));
+
+    std::vector<int> ids = {eng.tokenizer.bos_id};
+    for (int i = 0; (int)ids.size() < ctx_tokens; ++i) {
+        std::string line = "Akapit " + std::to_string(i + 1) + ". " + para[i % n_para] + "\n";
+        auto t = eng.tokenizer.encode(line, false);
+        ids.insert(ids.end(), t.begin(), t.end());
+    }
+    ids.resize(ctx_tokens);
+    {
+        std::string q = "\nPytanie: streść powyższy tekst po polsku w trzech zdaniach.\nOdpowiedź:";
+        auto t = eng.tokenizer.encode(q, false);
+        ids.insert(ids.end(), t.begin(), t.end());
+    }
+    const int P = (int)ids.size();
+
+    auto prefill_all = [&](int slot) -> int {
+        int pos = 0, tok = -1;
+        while (pos < P) {
+            int T = std::min(eng.pp_chunk_size, P - pos);
+            bool last = (pos + T == P);
+            int t = eng.prefill.prefill_chunk(eng.model, eng.kv_mgr, slot, ids.data() + pos, pos, T, last,
+                                              eng.d_scratch.g_logits);
+            if (last) tok = t;
+            pos += T;
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (!eng.kv_mgr.ensure_capacity(slot, P + steps + 1))
+            throw std::runtime_error("isolation test: KV pool too small");
+        eng.kv_mgr.slot_seq_len[slot] = P;
+        return tok;
+    };
+
+    // ---- Solo B=1 reference (informational: B=1 uses different GEMV kernels) ----
+    std::vector<int> solo;
+    {
+        int slot = eng.kv_mgr.alloc_slot();
+        int first = prefill_all(slot);
+        int h_slots[MAX_SLOTS], h_toks[MAX_SLOTS], h_pos[MAX_SLOTS];
+        for (int i = 0; i < MAX_SLOTS; ++i) { h_slots[i] = slot; h_toks[i] = (i == 0) ? first : 0; h_pos[i] = (i == 0) ? P : 0; }
+        CUDA_CHECK(cudaMemcpy(eng.d_scratch.g_slot_ids, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(eng.d_scratch.g_tokens,   h_toks,  sizeof(h_toks),  cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(eng.d_scratch.g_pos,      h_pos,   sizeof(h_pos),   cudaMemcpyHostToDevice));
+        int* d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_out, steps * sizeof(int)));
+        eng.run_paged_decode_dispatch(1, false, steps, d_out);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        solo.resize(steps + 1);
+        solo[0] = first;
+        CUDA_CHECK(cudaMemcpy(solo.data() + 1, d_out, steps * sizeof(int), cudaMemcpyDeviceToHost));
+        cudaFree(d_out);
+        eng.kv_mgr.free_slot(slot);
+    }
+
+    // ---- Batched B streams ----
+    std::vector<int> slots(B);
+    std::vector<int> first(B);
+    auto tp0 = std::chrono::steady_clock::now();
+    for (int s = 0; s < B; ++s) {
+        slots[s] = eng.kv_mgr.alloc_slot();
+        if (slots[s] < 0) throw std::runtime_error("isolation test: no free slot");
+        first[s] = prefill_all(slots[s]);
+    }
+    double pp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+    printf("  Prefilled %d x %d tokens in %.1f s (%.0f tok/s); KV pages used: %d/%d\n",
+           B, P, pp_sec, B * (double)P / pp_sec, eng.kv_mgr.used_pages(), eng.kv_mgr.gpu.num_pages);
+
+    int prefill_mismatch = 0;
+    for (int s = 1; s < B; ++s) if (first[s] != first[0]) ++prefill_mismatch;
+
+    int h_slots[MAX_SLOTS], h_toks[MAX_SLOTS], h_pos[MAX_SLOTS];
+    for (int i = 0; i < MAX_SLOTS; ++i) {
+        h_slots[i] = (i < B) ? slots[i] : slots[0];
+        h_toks[i]  = (i < B) ? first[i] : 0;
+        h_pos[i]   = (i < B) ? P : 0;
+    }
+    CUDA_CHECK(cudaMemcpy(eng.d_scratch.g_slot_ids, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(eng.d_scratch.g_tokens,   h_toks,  sizeof(h_toks),  cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(eng.d_scratch.g_pos,      h_pos,   sizeof(h_pos),   cudaMemcpyHostToDevice));
+
+    std::vector<std::vector<int>> gen(B);
+    for (int s = 0; s < B; ++s) gen[s].push_back(first[s]);
+    std::vector<float> logits((size_t)B * 128000);
+    long long logit_errors = 0, logit_rows_bad = 0, stream_divergences = 0;
+    int first_bad_step = -1;
+
+    for (int step = 0; step < steps; ++step) {
+        // Alternate between the full-logits kernel (CPU sampling / grammar) and the argmax-only kernel
+        bool wl = (step % 4) != 3;
+        eng.run_paged_decode_dispatch(B, wl, 1, nullptr);
+        CUDA_CHECK(cudaMemcpy(h_toks, eng.d_scratch.g_tokens, B * sizeof(int), cudaMemcpyDeviceToHost));
+        if (wl) CUDA_CHECK(cudaMemcpy(logits.data(), eng.d_scratch.g_logits, logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int s = 0; s < B; ++s) {
+            int bad = 0;
+            if (wl) {
+                const float* row = logits.data() + (size_t)s * 128000;
+                float ref = row[h_toks[s]];
+                for (int v = 0; v < 128000; ++v) if (row[v] > ref) ++bad;
+            }
+            if (bad) { logit_errors += bad; ++logit_rows_bad; if (first_bad_step < 0) first_bad_step = step; }
+            gen[s].push_back(h_toks[s]);
+            if (h_toks[s] != h_toks[0]) { ++stream_divergences; if (first_bad_step < 0) first_bad_step = step; }
+        }
+    }
+
+    int diverged_streams = 0;
+    for (int s = 1; s < B; ++s) if (gen[s] != gen[0]) ++diverged_streams;
+    int solo_match = 0;
+    while (solo_match < (int)solo.size() && solo_match < (int)gen[0].size() && solo[solo_match] == gen[0][solo_match]) ++solo_match;
+
+    printf("  Solo  (B=1): %s\n", eng.tokenizer.decode(solo).c_str());
+    printf("  Batch (s=0): %s\n", eng.tokenizer.decode(gen[0]).c_str());
+    for (int s = 1; s < B; ++s) {
+        if (gen[s] != gen[0]) {
+            printf("  Batch (s=%d, DIVERGED): %s\n", s, eng.tokenizer.decode(gen[s]).c_str());
+            break;
+        }
+    }
+    printf("  Prefill first-token mismatches across slots: %d\n", prefill_mismatch);
+    printf("  Streams diverging from stream 0:             %d / %d (token mismatches: %lld)\n",
+           diverged_streams, B - 1, stream_divergences);
+    printf("  Logit rows inconsistent with GPU argmax:     %lld (spurious logits: %lld)\n",
+           logit_rows_bad, logit_errors);
+    printf("  Solo vs batch common prefix:                 %d / %d tokens (informational)\n",
+           solo_match, steps + 1);
+    if (first_bad_step >= 0) printf("  First failing decode step: %d\n", first_bad_step);
+
+    for (int sid : slots) eng.kv_mgr.free_slot(sid);
+    bool ok = (prefill_mismatch == 0 && diverged_streams == 0 && logit_rows_bad == 0);
+    printf("  RESULT: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 static void run_longctx_benchmarks(LFM3ServerEngine& eng) {
@@ -234,6 +393,8 @@ int main(int argc, char** argv) {
     bool do_verify = false;
     bool do_bench  = false;
     bool do_serve  = true;
+    bool do_verify_batch = false;
+    int  vb_ctx = 6000, vb_B = 32, vb_steps = 256;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -246,12 +407,18 @@ int main(int argc, char** argv) {
         else if (a == "--verify")        do_verify = true;
         else if (a == "--bench-longctx") do_bench = true;
         else if (a == "--no-serve")      do_serve = false;
+        else if (a == "--verify-batch")  do_verify_batch = true;
+        else if (a == "--vb-ctx"   && i + 1 < argc) vb_ctx   = std::atoi(argv[++i]);
+        else if (a == "--vb-B"     && i + 1 < argc) vb_B     = std::max(1, std::min(MAX_SLOTS, std::atoi(argv[++i])));
+        else if (a == "--vb-steps" && i + 1 < argc) vb_steps = std::max(1, std::atoi(argv[++i]));
     }
 
     LFM3ServerEngine eng;
     eng.init(model_path, kv_mb, pp_chunk);
 
+    int exit_code = 0;
     if (do_verify) run_verification(eng);
+    if (do_verify_batch && !run_batch_isolation_test(eng, vb_ctx, vb_B, vb_steps)) exit_code = 2;
     if (do_bench)  run_longctx_benchmarks(eng);
 
     if (do_serve) {
@@ -260,5 +427,5 @@ int main(int argc, char** argv) {
     }
 
     eng.shutdown();
-    return 0;
+    return exit_code;
 }

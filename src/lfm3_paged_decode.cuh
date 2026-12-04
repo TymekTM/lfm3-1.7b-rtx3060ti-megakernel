@@ -575,6 +575,12 @@ __device__ __forceinline__ void paged_lm_head_and_argmax(
                 if (acc[nt][3] > bv[nt][1]) { bv[nt][1] = acc[nt][3]; bi[nt][1] = r_hi; }
             }
         }
+        // REQUIRED barrier: inside the loop each warp uses s_red_v[warp*128 .. +127] as logits-transpose
+        // scratch, while the argmax writes below go to s_red_v[warp*B + s] -> for warps 1..3 that lands
+        // INSIDE warp 0's scratch region. Without this barrier a lagging warp 0 clobbers the other warps'
+        // argmax candidates (wrong greedy token) and they clobber its pending logits (spurious logits),
+        // i.e. cross-stream garbage tokens whenever B >= 9 with full logits (CPU sampling / grammar).
+        __syncthreads();
         #pragma unroll
         for (int nt = 0; nt < NTILES; ++nt) {
             #pragma unroll
