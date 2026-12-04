@@ -33,6 +33,65 @@
 #include <cmath>
 #include <cstdarg>
 #include <ctime>
+#include <cstring>
+
+#include <dxgi1_4.h>
+#pragma comment(lib, "dxgi.lib")
+
+// WDDM residency budget for the DXGI adapter matching this CUDA device (matched by LUID).
+// Budget = how much local VRAM the OS lets THIS process keep resident (it already subtracts what
+// other processes hold); usage = what this process currently has resident. Exceeding the budget
+// makes WDDM demote our allocations to system memory -> PCIe-bound kernels.
+static bool query_wddm_vram_budget(const cudaDeviceProp& prop, size_t& budget, size_t& usage) {
+    IDXGIFactory4* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&factory))) return false;
+    LUID luid;
+    std::memcpy(&luid, prop.luid, sizeof(LUID));
+    IDXGIAdapter3* adapter = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3), (void**)&adapter))) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+        if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+            budget = (size_t)info.Budget;
+            usage  = (size_t)info.CurrentUsage;
+            ok = true;
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return ok;
+}
+
+// Device-wide VRAM in use by ALL processes (desktop compositor, browsers, wallpaper apps, ...) via NVML.
+// Loaded dynamically from the driver's nvml.dll so there is no link-time dependency.
+static bool query_nvml_vram_used(size_t& used, size_t& total) {
+    struct NvmlMemory { unsigned long long total, free, used; };
+    typedef int (*FnInit)();
+    typedef int (*FnShutdown)();
+    typedef int (*FnByBus)(const char*, void**);
+    typedef int (*FnMemInfo)(void*, NvmlMemory*);
+    HMODULE h = LoadLibraryA("nvml.dll");
+    if (!h) return false;
+    auto init     = (FnInit)    GetProcAddress(h, "nvmlInit_v2");
+    auto shutdown = (FnShutdown)GetProcAddress(h, "nvmlShutdown");
+    auto by_bus   = (FnByBus)   GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId_v2");
+    auto mem_info = (FnMemInfo) GetProcAddress(h, "nvmlDeviceGetMemoryInfo");
+    bool ok = false;
+    if (init && shutdown && by_bus && mem_info && init() == 0) {
+        char bus_id[64] = {0};
+        void* dev = nullptr;
+        NvmlMemory m = {};
+        if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), 0) == cudaSuccess &&
+            by_bus(bus_id, &dev) == 0 && mem_info(dev, &m) == 0) {
+            used = (size_t)m.used;
+            total = (size_t)m.total;
+            ok = true;
+        }
+        shutdown();
+    }
+    FreeLibrary(h);
+    return ok;
+}
 
 // ============================================================================
 // Thread-Safe Timestamped Server Logger
@@ -476,15 +535,45 @@ public:
                tokenizer.id_to_token.size(), tokenizer.merge_rank.size(),
                std::chrono::duration<double, std::milli>(t1 - t0).count());
 
-        // Auto-cap KV pool to available physical VRAM (reserve 1500 MB + prefill scratch to prevent Windows WDDM PCIe paging!)
-        size_t free_vram = 0, total_vram = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-        size_t reserve_mb = 1400 + (size_t)pp_chunk_size * 80 / 1024;
-        size_t safe_max_mb = (free_vram / (1024ULL * 1024ULL) > reserve_mb)
-                           ? (free_vram / (1024ULL * 1024ULL) - reserve_mb) : 512;
+        // Auto-cap KV pool so that model + KV pool + scratch stay INSIDE what is physically free.
+        // Under WDDM cudaMemGetInfo() (and the DXGI budget) ignore VRAM held by other processes:
+        // the desktop compositor, browsers and wallpaper apps keep 1.5-3 GB resident and touch it every
+        // frame. Over-committing makes WDDM page OUR allocations over PCIe on every submission and the
+        // multi-kernel Tensor-Core prefill collapses ~20x (10.7K -> 0.5K tok/s on a 6K prompt).
+        // Measured on RTX 3060 Ti: fast up to 3200 MB pool, paging at 3664 MB with 1.56 GB desktop usage.
+        // => available = DXGI budget - device-wide used (NVML, all processes) - our scratch reserve.
+        const size_t MB = 1024ULL * 1024ULL;
+        size_t prefill_scratch_mb = ((size_t)pp_chunk_size * (2048 * 4 + (2048 + 2048 + 15360 + 7680) * 2)
+                                     + (size_t)15360 * 2048 * 2) / MB;
+        // decode scratch (~45 MB incl. 16 MB logits) + cuBLAS workspace/handles + headroom for desktop growth
+        size_t reserve_mb = prefill_scratch_mb + 600;
+        size_t avail_mb = 0;
+        size_t budget = 0, usage = 0, dev_used = 0, dev_total = 0;
+        bool have_budget = query_wddm_vram_budget(prop, budget, usage);
+        bool have_nvml   = query_nvml_vram_used(dev_used, dev_total);
+        if (have_budget && have_nvml) {
+            avail_mb = (budget > dev_used) ? (budget - dev_used) / MB : 0;
+            printf("VRAM: WDDM budget %.0f MB, in use by all processes %.0f MB (this process %.0f MB) -> %zu MB available\n",
+                   budget / (double)MB, dev_used / (double)MB, usage / (double)MB, avail_mb);
+        } else if (have_nvml) {
+            size_t cap = dev_total * 92 / 100; // WDDM keeps ~8% of local VRAM out of reach
+            avail_mb = (cap > dev_used) ? (cap - dev_used) / MB : 0;
+            printf("VRAM: %.0f MB total, in use by all processes %.0f MB -> %zu MB available\n",
+                   dev_total / (double)MB, dev_used / (double)MB, avail_mb);
+        } else if (have_budget) {
+            avail_mb = (budget > usage) ? (budget - usage) / MB : 0;
+            printf("VRAM: WDDM budget %.0f MB, used by this process %.0f MB -> %zu MB available (other processes unknown!)\n",
+                   budget / (double)MB, usage / (double)MB, avail_mb);
+        } else {
+            size_t free_vram = 0, total_vram = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+            avail_mb = free_vram / MB;
+            printf("Free VRAM after model load (cudaMemGetInfo): %zu MB\n", avail_mb);
+        }
+        size_t safe_max_mb = (avail_mb > reserve_mb + 256) ? (avail_mb - reserve_mb) : 256;
         if (kv_mb == 0 || kv_mb > safe_max_mb) {
-            printf("Free VRAM after model load: %.0f MB -> auto-sizing KV pool to %zu MB (preventing WDDM paging)\n",
-                   free_vram / (1024.0 * 1024.0), safe_max_mb);
+            printf("Auto-sizing KV pool to %zu MB (requested %zu MB; reserve %zu MB for scratch) to avoid WDDM paging\n",
+                   safe_max_mb, kv_mb, reserve_mb);
             kv_mb = safe_max_mb;
         }
         kv_mgr.init(kv_mb, MAX_SLOTS);

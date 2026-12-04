@@ -29,7 +29,7 @@ Because a 1.7B model executes **~300 tiny kernel launches per token**, WDDM/CUDA
    - Page size `256` tokens, token-contiguous layout `[page][6 full layers][4 kvh][256 tok][128 dims]` = **`6.375 KB/tok`** (`816 MB` per `128K` context!).
    - SWA-256 layers use compact per-slot FP16 ring buffers (`2.62 MB/slot`).
    - Adaptive Split-KV FlashDecoding (`n_splits` up to 56 for `B=1`, up to 8 for `B=32`) saturates all 38 SMs and breaks long-stream stragglers.
-   - Auto-sizes KV pool to physical free VRAM minus WDDM paging guard (**588,288 KV tokens** on 8 GB RTX 3060 Ti).
+   - Auto-sizes KV pool to the WDDM budget minus VRAM held by *all* processes (NVML) minus scratch, so the pool never pushes the GPU into WDDM paging (~434K KV tokens on 8 GB RTX 3060 Ti with ~1.6 GB used by the desktop). Over-committing VRAM made prefill ~20x slower (0.5K vs 10.5K tok/s).
 5. **Unthrottled `FP16→FP16` Tensor Core Chunked Prefill (`src/lfm3_prefill.cuh`):**
    - GeForce Ampere throttles `FP16→FP32` Tensor Core (`HMMA.F32`) to 1/2 rate (`32.4 TFLOPS`), while `FP16→FP16` (`HMMA.F16`) runs at full **`64.8 TFLOPS`**.
    - Uses `CUBLAS_COMPUTE_16F` for projections + custom `flash_attn_prefill_paged_q8_tc_kernel` (`mma.m16n8k32` INT8 for `Q@K^T` + per-tile `mma.m16n8k16.f16` accumulated into FP32 `O[]` for `P@V`) — **+46% faster PP without any driver hacks**, matching `llama.cpp` top-1 logprob to `0.0001` (`-1.0021` vs `-1.0022`, 64/64 exact tokens).
@@ -104,7 +104,7 @@ CLI flags:
 - `--model <path>` — Path to `LFM3-1.7B-Q8_0.gguf`
 - `--host <ip>` — Bind address (`0.0.0.0` for LAN)
 - `--port <int>` — HTTP port (default `8080`)
-- `--kv-mb <int>` — Paged Q8_0 KV pool size in MB (`0` = auto-size safely to free VRAM)
+- `--kv-mb <int>` — Paged Q8_0 KV pool size in MB (`0` = auto; any value is capped to what fits without WDDM paging, see the startup `VRAM:` log line)
 - `--pp-chunk <int>` — Prefill chunk size (default `4096`)
 - `--verify` — Verify BPE tokenizer + Tensor-Core Prefill + Paged Decode vs `llama.cpp`
 - `--bench-longctx` — Run 4K–128K PP and multi-stream 8K–512K KV decode benchmarks
